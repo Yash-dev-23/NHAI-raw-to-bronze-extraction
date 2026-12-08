@@ -89,20 +89,24 @@ PIPELINE_SCRIPT_DEFAULT = Path(__file__).resolve().parent.parent / "pipeline" / 
 # ─────────────────────────────────────────────────────────────────────────────
 
 def parse_s3_uri(uri: str) -> tuple[str, str]:
-    """'s3://bucket/some//prefix/' -> ('bucket', 'some/prefix/')."""
+    """'s3://bucket/some/prefix/' -> ('bucket', 'some/prefix/').
+
+    IMPORTANT: internal double slashes are PRESERVED, not collapsed. This
+    bucket's raw-data prefix literally contains a double slash
+    ('nsv-dowloads-raw//unity-catalog/...') -- the objects only exist under
+    that exact key, so collapsing '//' to '/' makes every listing come back
+    empty. Only a single trailing slash is normalised here.
+    """
     if not uri.startswith("s3://"):
         raise ValueError(f"Not an s3:// URI: {uri!r}")
     rest = uri[len("s3://"):]
     bucket, _, prefix = rest.partition("/")
     if not bucket:
         raise ValueError(f"Could not parse bucket out of: {uri!r}")
-    # Collapse accidental "//" and normalise to always end with exactly one
-    # trailing slash (if non-empty) so prefix joins below don't double up.
-    parts = [p for p in prefix.split("/") if p != ""]
-    norm_prefix = "/".join(parts)
-    if norm_prefix:
-        norm_prefix += "/"
-    return bucket, norm_prefix
+    prefix = prefix.rstrip("/")
+    if prefix:
+        prefix += "/"
+    return bucket, prefix
 
 
 def s3_join(prefix: str, *parts: str) -> str:
