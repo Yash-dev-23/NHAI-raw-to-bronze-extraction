@@ -393,6 +393,67 @@ validation_logger.addHandler(_file_handler)
 
 # No console/stream handler -- errors are recorded, never printed raw.
 
+# ── Deep-trace logger ─────────────────────────────────────────────────────────
+# A SEPARATE, always-on logger (independent of validation_logger above, which
+# stays CRITICAL-only on purpose). This one writes EVERY step of the run --
+# INFO/WARNING/ERROR alike -- with a timestamp, BOTH to a dedicated file and
+# to stdout, so a run can be followed line by line and any "why wasn't this
+# parquet produced" question is answerable afterwards. It never raises.
+TRACE_FILE = LOG_DIR / f"pipeline_trace_{_RUN_TAG}.log"
+trace_logger = logging.getLogger(f"nsv_bronze_trace_{_RUN_TAG}")
+trace_logger.setLevel(logging.DEBUG)
+trace_logger.handlers.clear()
+trace_logger.propagate = False
+_trace_fmt = logging.Formatter("%(asctime)s | %(levelname)-7s | %(message)s")
+_trace_file_handler = logging.FileHandler(_long_path(str(TRACE_FILE)), mode="w", encoding="utf-8")
+_trace_file_handler.setLevel(logging.DEBUG)
+_trace_file_handler.setFormatter(_trace_fmt)
+trace_logger.addHandler(_trace_file_handler)
+_trace_stream_handler = logging.StreamHandler(sys.stdout)
+_trace_stream_handler.setLevel(logging.INFO)
+_trace_stream_handler.setFormatter(_trace_fmt)
+trace_logger.addHandler(_trace_stream_handler)
+
+
+def trace(msg: str, level: str = "INFO") -> None:
+    """Timestamped deep-trace line. Never raises, never stops the run."""
+    try:
+        trace_logger.log(getattr(logging, level, logging.INFO), msg)
+    except Exception:
+        pass
+
+
+def _trace_unhandled(exc_type, exc_value, exc_tb):
+    """Last-resort hook: a crash that escapes the pipeline's own try/except
+    still gets a timestamped traceback in the trace log before Python exits."""
+    if exc_type is not None and not issubclass(exc_type, KeyboardInterrupt):
+        trace("UNHANDLED CRASH -- pipeline stopped here:\n"
+              + "".join(traceback.format_exception(exc_type, exc_value, exc_tb)), "ERROR")
+    sys.__excepthook__(exc_type, exc_value, exc_tb)
+
+
+import traceback
+sys.excepthook = _trace_unhandled
+
+
+def _df_chainage_span(df) -> str:
+    """Best-effort 'chainage <min>..<max> (N rows)' summary for a frame, used
+    in trace lines so a missing/short chainage is visible without opening the
+    file. Returns '' if no recognisable chainage column exists."""
+    try:
+        if df is None or getattr(df, "empty", True):
+            return ""
+        cols = {str(c).strip().casefold(): c for c in df.columns}
+        for key in ("chainage", "start_chainage", "start chainage"):
+            if key in cols:
+                s = pd.to_numeric(df[cols[key]], errors="coerce").dropna()
+                if len(s):
+                    return f"chainage {s.min():.0f}..{s.max():.0f} ({len(s)} numeric rows)"
+                return f"chainage column '{cols[key]}' present but NO numeric values"
+        return ""
+    except Exception:
+        return ""
+
 VALIDATION_ISSUES = []  # list[dict]: timestamp, severity, stage, file, table, column, issue -- ALL severities, for the CSV
 
 
@@ -466,6 +527,13 @@ def raise_if_critical(stage: str):
 
 print(f"Validation log : {LOG_FILE}")
 print(f"Validation csv : {ISSUE_CSV}")
+print(f"Trace log      : {TRACE_FILE}")
+trace("=" * 70)
+trace(f"RUN START  Zone={ZONE} Phase={PHASE} Cycle={CYCLE} UPC={UPC} date={RUN_DATE}")
+trace(f"  DELIVERABLE_ROOT = {DELIVERABLE_ROOT}")
+trace(f"  BACKUP_ROOT      = {BACKUP_ROOT}")
+trace(f"  OUTPUT_ROOT      = {OUTPUT_ROOT}")
+trace(f"  BACKUP_INDEX     = {BACKUP_INDEX_FILE} | sheet={BACKUP_INDEX_SHEET}")
 
 # %% Cell 8 [code]
 # ──────────────────────────────────────────────────────────────────────
@@ -1793,6 +1861,8 @@ def write_bronze_table(df: pd.DataFrame, output_root: str, source: str, project:
         'error': '',
     }
     if df is None or df.empty:
+        trace(f"PARQUET SKIP  source={source} table={table_name} file='{source_file}' "
+              f"-> empty/None dataframe, nothing written", "WARNING")
         return summary
 
     try:
@@ -1827,8 +1897,14 @@ def write_bronze_table(df: pd.DataFrame, output_root: str, source: str, project:
             ),
         })
         summary['col_info'] = col_info
+        trace(f"PARQUET OK    source={source} table={table_name} "
+              f"rows={len(typed_df)} cols={len(typed_df.columns)} "
+              f"schema_matched={summary['schema_matched']} "
+              f"{_df_chainage_span(typed_df)} -> {out_path}")
     except Exception as exc:
         summary.update({'status': 'ERROR', 'error': concise_exc(exc)})
+        trace(f"PARQUET FAIL  source={source} table={table_name} file='{source_file}' "
+              f"-> {concise_exc(exc)}", "ERROR")
     return summary
 
 # %% Cell 27 [code]
@@ -6480,6 +6556,8 @@ for i, rec in enumerate(lane_files, 1):
     except Exception as exc:
         short = concise_exc(exc)
         print(f"  ERROR extracting workbook: {short}")
+        trace(f"WORKBOOK FAIL lane={rec['lane']} project='{rec['project']}' "
+              f"file='{rec['file_path']}' -> {short} (NO parquet written for this workbook)", "ERROR")
         backup_skipped.append({**rec, 'reason': short})
         log_issue("CRITICAL", "Backup",
                    f"Workbook extraction failed (one or more of GPS/Roughness/Rutting/"
@@ -6612,6 +6690,9 @@ for i, rec in enumerate(lane_files, 1):
         # Some files' GPS sheet spans too short a chainage range to form
         # even one 10m segment — not an error, just no usable data here.
         print(f"  SKIPPED: no segments (GPS chainage range too short), {round(time.time() - t0, 1)}s")
+        trace(f"CHAINAGE SKIP lane={rec['lane']} file='{rec['file_path']}' -> GPS chainage range too "
+              f"short to form a 10m segment; Unified_Segments (and stage parquets) NOT written. "
+              f"{_df_chainage_span(stage_tables.get('GPS_Geometry'))}", "WARNING")
         backup_skipped.append({**rec, 'reason': 'empty geometry (chainage range too short)'})
         log_issue("WARNING", "Backup",
                    "GPS chainage range too short to form a 10m segment; Unified_Segments skipped.",
@@ -6654,6 +6735,8 @@ for i, rec in enumerate(lane_files, 1):
                        f"'{stage_name}' produced no data for this lane workbook "
                        f"(sheet missing, unreadable, or empty).",
                        file=rec['file_path'], table=stage_name)
+            trace(f"STAGE EMPTY  lane={rec['lane']} table={stage_name} file='{rec['file_path']}' "
+                  f"-> no parquet (sheet missing, unreadable, or empty)", _sev if _sev != "CRITICAL" else "ERROR")
             continue
         # "Potholes" gets its OWN distinct schema key, never the raw
         # stage_name -- your schema file's "Potholes" entry describes
@@ -7172,4 +7255,32 @@ else:
 
 print(f"\nFull log : {LOG_FILE}")
 print(f"Full csv : {ISSUE_CSV}")
+
+# ── Deep-trace run summary ────────────────────────────────────────────────────
+# One closing block so the trace file is self-contained: how many parquets
+# were written vs failed, and every issue grouped by severity, with the file
+# and table each one points at. This is the "which parquet didn't get made,
+# and why" answer in one place.
+try:
+    _ok = [r for r in backup_summary_rows if r.get('status') == 'SUCCESS']
+    _bad = [r for r in backup_summary_rows if r.get('status') not in ('SUCCESS',)]
+    trace("=" * 70)
+    trace(f"RUN SUMMARY  Zone={ZONE} Phase={PHASE} Cycle={CYCLE} UPC={UPC}")
+    trace(f"  backup tables written OK : {len(_ok)}")
+    trace(f"  backup tables NOT written: {len(_bad)}")
+    for _r in _bad:
+        trace(f"    - {_r.get('table_name')} [{_r.get('status')}] "
+              f"file='{_r.get('source_file')}' {_r.get('error', '')}", "WARNING")
+    if VALIDATION_ISSUES:
+        from collections import Counter as _Counter
+        _sev_counts = _Counter(r['severity'] for r in VALIDATION_ISSUES)
+        trace(f"  validation issues: " + ", ".join(f"{k}={v}" for k, v in _sev_counts.items()))
+        for _iss in VALIDATION_ISSUES:
+            if _iss['severity'] in ('CRITICAL', 'ERROR'):
+                trace(f"    [{_iss['severity']}] {_iss['stage']} table='{_iss['table']}' "
+                      f"file='{_iss['file']}' -> {_iss['issue']}", "ERROR")
+    trace(f"Trace log : {TRACE_FILE}")
+    trace("=" * 70)
+except Exception as _trace_exc:
+    trace(f"trace summary failed: {concise_exc(_trace_exc)}", "WARNING")
 

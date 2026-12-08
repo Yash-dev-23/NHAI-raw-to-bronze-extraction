@@ -337,15 +337,24 @@ def run_one_upc(
         env.update(extra_env)
 
         print(f"[{target.label}] running pipeline subprocess...")
+        # Tee the pipeline's stdout+stderr to a persistent, timestamped log
+        # OUTSIDE the staging dir (which gets deleted), so the full
+        # step-by-step trace is still available after the run.
+        _run_logs_dir = run_root / "_run_logs"
+        _run_logs_dir.mkdir(parents=True, exist_ok=True)
+        _upc_log = _run_logs_dir / f"{target.zone}_{target.phase}_{target.cycle}_{target.upc}.log"
         proc = subprocess.run(
             [python_executable, str(pipeline_script)],
             env=env,
             capture_output=True,
             text=True,
         )
+        _captured = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
+        _upc_log.write_text(_captured, encoding="utf-8")
         log_path = upc_dir / "pipeline_run.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        log_path.write_text((proc.stdout or "") + "\n" + (proc.stderr or ""), encoding="utf-8")
+        log_path.write_text(_captured, encoding="utf-8")
+        print(f"  full trace log -> {_upc_log}")
 
         if proc.returncode != 0:
             tail = "\n".join((proc.stderr or proc.stdout or "").splitlines()[-25:])
