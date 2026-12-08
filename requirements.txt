@@ -1,0 +1,17 @@
+# D4 Missing -- Raw-to-Bronze extraction pipeline (EC2 / S3 version)
+#
+# Trimmed to packages actually imported by the pipeline (verified against
+# D4_Missing_Current_v1.1.ipynb's real `import` statements -- the notebook's
+# old %pip list carried several packages, e.g. geopandas/shapely/PyMuPDF/
+# google-auth*/sqlalchemy/pyyaml/tqdm/python-dotenv, that are never imported
+# anywhere in this notebook and were dropped here).
+#
+# boto3 is new: required for the S3 download/upload wrapper around the
+# (otherwise unmodified) local-filesystem pipeline logic.
+
+pandas>=2.0,<3.0
+numpy>=1.24,<2.0
+openpyxl>=3.1
+Pillow>=10.0
+rapidfuzz>=3.0
+boto3>=1.34
