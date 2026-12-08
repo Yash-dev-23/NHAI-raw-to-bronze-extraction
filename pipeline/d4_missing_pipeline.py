@@ -98,24 +98,60 @@ def _long_path(path: str) -> str:
 
 
 # ── Paths ──────────────────────────────────────────────────────────────────────
-DELIVERABLE_ROOT = (
-    r"/Volumes/nhai_dhms/nsv/nsv_downloads/Zone_C/Phase_1/Cycle_1/N_04024_04001_MH/deliverable/"
+# All overridable via environment variables so the SAME script can run
+# per-UPC on EC2 (values injected by scripts/run_s3_pipeline.py, which
+# downloads one UPC's deliverable/backup from S3 into a local temp dir,
+# sets these env vars, runs this script as a subprocess, then uploads the
+# local OUTPUT_ROOT contents back to S3). The hardcoded strings below are
+# ONLY a fallback for ad-hoc manual/local runs -- they point at
+# Databricks-only paths that don't exist on EC2 by design, so a forgotten
+# env var fails loudly instead of silently reprocessing the wrong project.
+DELIVERABLE_ROOT = os.environ.get(
+    "DELIVERABLE_ROOT",
+    r"/Volumes/nhai_dhms/nsv/nsv_downloads/Zone_C/Phase_1/Cycle_1/N_04024_04001_MH/deliverable/",
 )
-BACKUP_ROOT = (
-    r"/Volumes/nhai_dhms/nsv/nsv_downloads/Zone_C/Phase_1/Cycle_1/N_04024_04001_MH/backup/"
+BACKUP_ROOT = os.environ.get(
+    "BACKUP_ROOT",
+    r"/Volumes/nhai_dhms/nsv/nsv_downloads/Zone_C/Phase_1/Cycle_1/N_04024_04001_MH/backup/",
 )
-DASHCAM_FILE      = r"/Workspace/Shared/Dependency_Files/DAHSCAM_Data.xlsx"    # AI dashcam defect detections
-DAMS_FILE         = r"/Workspace/Shared/Dependency_Files/DAMS_Data.csv"        # field-reported defects (RSA/TSP1/TSP2)
-OUTPUT_ROOT = r"/Volumes/nhai_dhms/bronze_layer/extraction_data/final_bronze_output/"
+# _REPO_CONFIG_DIR = <repo>/config -- holds the files shipped alongside this
+# script (DAHSCAM_Data.xlsx, DAMS_Data.csv, schemas_with_patching.xlsx,
+# backup_index/*.xlsx) so the script runs out-of-the-box on EC2 with zero
+# env vars configured, exactly as the per-UPC env vars are the normal way
+# to point it at a specific run's deliverable/backup/output instead.
+_REPO_CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"
 
-SCHEMA_FILE = (
-    r"/Workspace/Users/vipin.yadav9086@softsensor.ai/Extraction_B_Failing_UPC/schemas_with_patching.xlsx"
-)
+DASHCAM_FILE = os.environ.get("DASHCAM_FILE", str(_REPO_CONFIG_DIR / "DAHSCAM_Data.xlsx"))
+DAMS_FILE    = os.environ.get("DAMS_FILE",    str(_REPO_CONFIG_DIR / "DAMS_Data.csv"))
+OUTPUT_ROOT  = os.environ.get("OUTPUT_ROOT",  r"/Volumes/nhai_dhms/bronze_layer/extraction_data/final_bronze_output/")
 
-BACKUP_INDEX_FILE = (
-    r"/Workspace/Users/vipin.yadav9086@softsensor.ai/Extraction_B_Failing_UPC/Zone_C_Links.xlsx"
-)
-BACKUP_INDEX_SHEET = "Zone C"
+SCHEMA_FILE = os.environ.get("SCHEMA_FILE", str(_REPO_CONFIG_DIR / "schemas_with_patching.xlsx"))
+
+# Backup-index workbook is ZONE-specific (each zone has its own file+sheet
+# -- see BACKUP_INDEX_MAP below). BACKUP_INDEX_DIR is the folder holding
+# all of them (shipped in this repo under config/backup_index/).
+# BACKUP_INDEX_FILE / BACKUP_INDEX_SHEET themselves are resolved a bit
+# further down, right after ZONE is parsed out of BACKUP_ROOT -- kept as
+# plain globals (not inlined into find_lane_files()) so every existing
+# reference/error-message elsewhere keeps working unmodified.
+BACKUP_INDEX_DIR = os.environ.get("BACKUP_INDEX_DIR", str(_REPO_CONFIG_DIR / "backup_index"))
+
+# zone letter -> (filename inside BACKUP_INDEX_DIR, sheet name).
+# NOTE: Zone_C_Links.xlsx ALSO contains "Zone B"/"Zone D" sheets, and
+# Zone_E_all_link 2.xlsx contains "Zone A/B/C/D" sheets too -- but those
+# extra sheets either use a different column layout (missing the 'UPC'
+# and/or 'Column1..6' columns find_lane_files() requires) or are of
+# unconfirmed authority vs. the dedicated per-zone file below (pending
+# check with the team). Until confirmed, every zone always resolves to
+# its OWN dedicated file -- never to an overlapping sheet living inside
+# another zone's workbook.
+BACKUP_INDEX_MAP = {
+    "A": ("Backup_Path._Zone_A.xlsx", "Zone A"),
+    "B": ("Zone_B_Links.xlsx", "Zone B"),
+    "C": ("Zone_C_Links.xlsx", "Zone C"),
+    "D": ("Backup_Path._Zone_D.xlsx", "Zone D"),
+    "E": ("Zone_E_all_link 2.xlsx", "Zone E"),
+}
 
 RUN_DATE = datetime.today().date()
 
@@ -235,10 +271,29 @@ LIMIT_DELIVERABLE_PROJECTS = None
 LIMIT_LANE_FILES           = None
 ZONE, PHASE, CYCLE, UPC = deliverable_metadata
 
+# Resolve the zone-specific backup index file/sheet now that ZONE is known.
+# BACKUP_INDEX_FILE/BACKUP_INDEX_SHEET env vars (if both set) override the
+# map entirely, for ad-hoc testing against a one-off index file.
+if os.environ.get("BACKUP_INDEX_FILE") and os.environ.get("BACKUP_INDEX_SHEET"):
+    BACKUP_INDEX_FILE  = os.environ["BACKUP_INDEX_FILE"]
+    BACKUP_INDEX_SHEET = os.environ["BACKUP_INDEX_SHEET"]
+else:
+    _zone_key = ZONE.strip().upper()
+    if _zone_key not in BACKUP_INDEX_MAP:
+        raise ValueError(
+            f"No backup-index file configured for Zone {ZONE!r} in "
+            f"BACKUP_INDEX_MAP (known zones: {sorted(BACKUP_INDEX_MAP)}). "
+            "Add an entry there, or set BACKUP_INDEX_FILE/BACKUP_INDEX_SHEET "
+            "env vars to override."
+        )
+    _index_filename, BACKUP_INDEX_SHEET = BACKUP_INDEX_MAP[_zone_key]
+    BACKUP_INDEX_FILE = str(Path(BACKUP_INDEX_DIR) / _index_filename)
+
 print("Zone :", ZONE)
 print("Phase:", PHASE)
 print("Cycle:", CYCLE)
 print("UPC  :", UPC)
+print("Backup index:", BACKUP_INDEX_FILE, "| sheet:", BACKUP_INDEX_SHEET)
 
 # %% Cell 7 [code]
 # ─────────────────────────────────────────────────────────────────────────────
